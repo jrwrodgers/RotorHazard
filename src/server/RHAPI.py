@@ -5,7 +5,7 @@ from Database import LapSource
 import util.DatabaseReader as DatabaseReader
 
 API_VERSION_MAJOR = 1
-API_VERSION_MINOR = 13
+API_VERSION_MINOR = 14
 
 import dataclasses
 import json
@@ -1310,6 +1310,12 @@ class RaceAPI():
     def lap_add(self, seat_index, timestamp, peak=None):
         seat = self._racecontext.interface.nodes[seat_index]
         return self._racecontext.race.add_lap(seat, timestamp, LapSource.API, peak=peak)
+
+    @callWithDatabaseWrapper
+    def split_add(self, seat_index, split_id, timestamp, distance=0.0, time_callout=False, speed_callout=False, name_callout=False):
+        split_time_stamp = (timestamp - self._racecontext.race.start_time_monotonic) * 1000  # ms since race start
+        return self._racecontext.race.add_split(seat_index, split_id, split_time_stamp, distance,
+                                                time_callout, speed_callout, name_callout)
 
     def laps_replace(self, seat_index, laps):
         self._racecontext.race.replace_laps({

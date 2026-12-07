@@ -427,7 +427,7 @@ class ServerTest(unittest.TestCase):
 
     def test_api_root(self):
         self.assertEqual(server.RHAPI.API_VERSION_MAJOR, 1)
-        self.assertEqual(server.RHAPI.API_VERSION_MINOR, 13)
+        self.assertEqual(server.RHAPI.API_VERSION_MINOR, 14)
         self.assertEqual(server.RHAPI.__, server.RHAPI.language.__)
 
     def test_interface_api_add_kept(self):
@@ -1125,6 +1125,73 @@ class ServerTest(unittest.TestCase):
 
         race.discard_laps()
         self.assertIsNone(server.RHAPI.race.lap_insert(0, 20000))
+
+    def split_race(self):
+        '''Running race with a pilot in seat 0 and no lap yet; returns the race.'''
+        self._restore_race_after()
+        self.auto_adjust_heat()
+        race = server.RaceContext.race
+        race.stage(immediate=True)
+        for _ in range(100):
+            if race.race_status == RaceStatus.RACING:
+                break
+            gevent.sleep(0.1)
+        self.assertEqual(race.race_status, RaceStatus.RACING)
+        return race
+
+    def test_split_add(self):
+        race = self.split_race()
+        node = server.RaceContext.interface.nodes[0]
+        start = race.start_time_monotonic
+
+        # a split before the seat's first pass (lap 0) has nothing to be measured from
+        self.assertIsNone(server.RHAPI.race.split_add(0, 0, start + 30.0))
+        race.add_lap(node, start + 35.0, LapSource.API)
+
+        # the second split of a lap needs the first
+        self.assertIsNone(server.RHAPI.race.split_add(0, 1, start + 38.0))
+        split = server.RHAPI.race.split_add(0, 0, start + 40.0)
+        self.assertEqual((split['lap_id'], split['split_id'], round(split['split_time'])), (0, 0, 5000))
+        self.assertIsNone(server.RHAPI.race.split_add(0, 0, start + 41.0))  # already recorded for this lap
+        split = server.RHAPI.race.split_add(0, 1, start + 46.0)
+        self.assertEqual((split['lap_id'], split['split_id'], round(split['split_time'])), (0, 1, 6000))
+        self.assertEqual([(s.lap_id, s.split_id) for s in server.RHAPI.db.lap_splits()], [(0, 0), (0, 1)])
+
+        # splits show in the lap list without a secondary split timer
+        self.assertEqual([s['split_id'] for s in race.get_splits(0, 0)], [0, 1])
+
+        # the next lap starts its splits again from its own pass
+        race.add_lap(node, start + 65.0, LapSource.API)
+        split = server.RHAPI.race.split_add(0, 0, start + 68.0)
+        self.assertEqual((split['lap_id'], round(split['split_time'])), (1, 3000))
+
+        # a seat with no pilot, and a race that is not running, record nothing
+        self.assertIsNone(server.RHAPI.race.split_add(1, 0, start + 70.0))
+        race.stop()
+        self.assertIsNone(server.RHAPI.race.split_add(0, 1, start + 72.0))
+        self.assertEqual(len(server.RHAPI.db.lap_splits()), 3)
+
+    def test_secondary_split_pass_record(self):
+        from types import SimpleNamespace
+        from ClusterNodeSet import SecondaryNode
+        race = self.split_race()
+        node = server.RaceContext.interface.nodes[0]
+        race.add_lap(node, race.start_time_monotonic + 35.0, LapSource.API)
+        triggered = []
+        secondary = SimpleNamespace(
+            _racecontext=server.RaceContext, id=0, address='test', lastContactTime=0, numContacts=0,
+            timeDiffMedianMs=0, isActionMode=False, info={'event': 'splitTest'}, distance=0.0,
+            timeCalloutFlag=False, speedCalloutFlag=False, nameCalloutFlag=False,
+            parentNodeSet=SimpleNamespace(Events=SimpleNamespace(trigger=lambda evt, data: triggered.append(evt))),
+            prevSecPassTStamps={}, nextSecObj=None, sio=mock.Mock())
+        SecondaryNode.on_pass_record(secondary, {'node': 0, 'timestamp': race.start_time_epoch_ms + 42000})
+        splits = server.RHAPI.db.lap_splits()
+        self.assertEqual([(s.lap_id, s.split_id, round(s.split_time)) for s in splits], [(0, 0, 7000)])
+        self.assertEqual(triggered, ['splitTest'])
+        # out of order for this secondary: no second record, no event
+        SecondaryNode.on_pass_record(secondary, {'node': 0, 'timestamp': race.start_time_epoch_ms + 43000})
+        self.assertEqual(len(server.RHAPI.db.lap_splits()), 1)
+        self.assertEqual(triggered, ['splitTest'])
 
     def test_resave_laps_socket(self):
         pilot = server.RHAPI.db.pilot_add()

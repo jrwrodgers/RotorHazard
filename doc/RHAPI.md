@@ -1557,6 +1557,16 @@ Add a lap record to the current race. Laps must be entered sequentially. No retu
 - `timestamp` (int): timestamp of lap to add, in server monotonic time
 - `peak` _(optional)_ (int): peak RSSI of the pass, stored with the lap
 
+#### race.split_add(seat_index, split_id, timestamp, distance=0.0, time_callout=False, speed_callout=False, name_callout=False)
+Record a split pass on a seat of the running race, for split gates timed by a plugin (secondary split timers record their own). A split is measured from the seat's latest lap pass for the lap's first split (`split_id` 0), otherwise from the lap's previous split; splits must arrive in order, once per lap. The split is stored with the current laps (and saved with the race), shown in the lap lists and called out as set; it is stored without its speed once the pilot has finished. Returns `dict` with `node_index`, `pilot_id`, `lap_id`, `split_id`, `split_time_stamp` and `split_time` (both in milliseconds), `split_time_formatted` and `split_speed`; or `None` if the pass is ignored: race not running, no pilot on the seat, before the seat's first pass, out of order, or a non-positive split time.
+- `seat_index` (int): seat on which the split was passed
+- `split_id` (int): split number, from 0 for the first split gate; choose numbers that do not clash with any secondary split timers, which use their position in the secondary timer list
+- `timestamp` (float): time of the pass, in server monotonic time (as for `lap_add`)
+- `distance` _(optional)_ (float): distance from the previous gate, to give a speed; 0 for none
+- `time_callout` _(optional)_ (boolean): call out the split time
+- `speed_callout` _(optional)_ (boolean): call out the speed
+- `name_callout` _(optional)_ (boolean): call out the pilot name with the split
+
 #### race.laps_replace(seat_index, laps)
 Replace all laps of a seat in the current race, as the Marshal page does for the current race: laps are renumbered, results recalculated and the lap list broadcast to all clients, and `Evt.RACE_LAPS_REPLACE` is triggered. No return value.
 - `seat_index` (int): seat whose laps to replace

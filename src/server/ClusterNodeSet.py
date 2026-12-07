@@ -500,39 +500,8 @@ class SecondaryNode:
                             # a speed after the pilot is done is called out but not stored
                             pilot_done_flag = bool(self._racecontext.race.get_node_finished_flag(node_index))
 
-                            act_laps_list = self._racecontext.race.get_active_laps(late_lap_flag=True)[node_index]
-                            lap_count = max(0, len(act_laps_list) - 1)
                             split_id = self.id
-
-                            # get timestamp for last lap pass (including lap 0)
-                            if len(act_laps_list) > 0:
-                                last_lap_ts = act_laps_list[-1].lap_time_stamp
-                                lap_split = self._racecontext.rhdata.get_lapSplits_by_lap(node_index, lap_count)
-
-                                if len(lap_split) <= 0: # first split for this lap
-                                    if split_id == 0:
-                                        last_split_ts = last_lap_ts
-                                    else:
-                                        logger.debug('Ignoring (first) out-of-order split {} for node {}, time {}, pilot {}'.\
-                                                     format(split_id+1, node_index+1, split_ts_epoch_str, callsign))
-                                        last_split_ts = None
-                                else:
-                                    last_split_id = lap_split[-1].split_id
-                                    if split_id > last_split_id:
-                                        if split_id == last_split_id + 1:
-                                            last_split_ts = lap_split[-1].split_time_stamp
-                                        else:
-                                            logger.debug('Ignoring split due to missing splits between {} and {} for node {}, time {}, pilot {}'.\
-                                                         format(last_split_id+1, split_id+1, node_index+1, split_ts_epoch_str, callsign))
-                                            last_split_ts = None
-                                    else:
-                                        logger.debug('Ignoring out-of-order split {} for node {}, time {}, pilot {}'.\
-                                                     format(split_id+1, node_index+1, split_ts_epoch_str, callsign))
-                                        last_split_ts = None
-                            else:
-                                logger.debug('Ignoring split {} before zero lap for node {}, time {}, pilot {}'.\
-                                             format(split_id+1, node_index+1, split_ts_epoch_str, callsign))
-                                last_split_ts = None
+                            lap_count, last_split_ts = self._racecontext.race.get_split_base_time_stamp(node_index, split_id)
 
                             duration = int(self.info.get('toneDuration', 0))
                             if duration > 0:
@@ -542,39 +511,12 @@ class SecondaryNode:
                                 if frequency > 0 and volume > 0:
                                     self._racecontext.rhui.emit_play_beep_tone(duration, frequency, volume, toneType)
 
-                            split_time = round(split_ts - last_split_ts, 3) if last_split_ts is not None else None
-
-                            if split_time is not None and split_time <= 0.0:
-                                logger.info('Ignoring split {} with non-positive time {} for node {}, time {}, pilot {}'.\
-                                             format(split_id+1, split_time, node_index+1, split_ts_epoch_str, callsign))
-
-                            elif split_time is not None:
-
-                                split_speed = round(self.distance / float(split_time), 2) if self.distance > 0.0 else None
-                                split_time_str = RHUtils.format_split_time_to_str(split_time, self._racecontext.serverconfig.get_item('UI', 'timeFormat'))
-                                logger.info('Split pass record: Node {}, pilot {}, lap {}, split {}, time={} {}, speed={}' \
-                                    .format(node_index+1, callsign, lap_count+1, split_id+1, split_time_str, split_ts_epoch_str, \
-                                            ('{0:.2f}'.format(split_speed) if split_speed is not None else 'None')))
-
-                                split_data = {
-                                    'node_index': node_index,
-                                    'pilot_id': pilot_id,
-                                    'lap_id': lap_count,
-                                    'split_id': split_id,
-                                    'split_time_stamp': split_ts,
-                                    'split_time': split_time,
-                                    'split_time_formatted': split_time_str,
-                                    'split_speed': split_speed,
-                                    'time_callout_flag': self.timeCalloutFlag,
-                                    'speed_callout_flag': self.speedCalloutFlag,
-                                    'name_callout_flag': self.nameCalloutFlag
-                                }
-
-                                self._racecontext.rhdata.add_lapSplit(
-                                        dict(split_data, split_speed=None) if pilot_done_flag else split_data)
-                                self._racecontext.rhui.emit_split_pass_info(split_data)
+                            if last_split_ts is not None:
+                                split_data = self._racecontext.race.record_split(node_index, pilot_id, lap_count, split_id,
+                                        split_ts, last_split_ts, self.distance, self.timeCalloutFlag,
+                                        self.speedCalloutFlag, self.nameCalloutFlag)
                                 eventStr = self.info.get('event')
-                                if eventStr and len(eventStr) > 0:
+                                if split_data and eventStr and len(eventStr) > 0:
                                     if self.parentNodeSet and self.parentNodeSet.Events:
                                         self.parentNodeSet.Events.trigger(eventStr, split_data)
                                     else:

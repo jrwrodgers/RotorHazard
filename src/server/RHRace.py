@@ -1969,27 +1969,114 @@ class RHRace():
         }
         return current_laps
 
+    def get_split_base_time_stamp(self, node_index, split_id):
+        '''Returns (lap_id, time stamp in ms) that a split pass on the seat is measured from: the latest lap
+           pass for the lap's first split, else the lap's previous split. The time stamp is None if the split
+           comes before the seat's first pass (lap 0) or out of order (an earlier split of the lap is missing,
+           or this or a later one is already recorded).'''
+        act_laps_list = self.get_active_laps(late_lap_flag=True)[node_index]
+        lap_id = max(0, len(act_laps_list) - 1)
+        if len(act_laps_list) <= 0:
+            logger.debug('Ignoring split {} before zero lap for node {}'.format(split_id+1, node_index+1))
+            return lap_id, None
+        lap_split = self._racecontext.rhdata.get_lapSplits_by_lap(node_index, lap_id)
+        if len(lap_split) <= 0:  # first split for this lap
+            if split_id == 0:
+                return lap_id, act_laps_list[-1].lap_time_stamp
+            logger.debug('Ignoring (first) out-of-order split {} for node {}'.format(split_id+1, node_index+1))
+            return lap_id, None
+        last_split_id = lap_split[-1].split_id
+        if split_id == last_split_id + 1:
+            return lap_id, lap_split[-1].split_time_stamp
+        if split_id > last_split_id:
+            logger.debug('Ignoring split due to missing splits between {} and {} for node {}'.\
+                         format(last_split_id+1, split_id+1, node_index+1))
+        else:
+            logger.debug('Ignoring out-of-order split {} for node {}'.format(split_id+1, node_index+1))
+        return lap_id, None
+
+    def record_split(self, node_index, pilot_id, lap_id, split_id, split_time_stamp, base_time_stamp, \
+                     distance=0.0, time_callout=False, speed_callout=False, name_callout=False):
+        '''Stores a split pass measured from base_time_stamp (see get_split_base_time_stamp; both in ms since
+           the race start) and sends it to clients. Returns the split data, or None if its time is not positive.
+           A split after the pilot is done is stored without its speed.'''
+        pilot_obj = self._racecontext.rhdata.get_pilot(pilot_id)
+        callsign = pilot_obj.callsign if pilot_obj else None
+        split_time = round(split_time_stamp - base_time_stamp, 3)
+        if split_time <= 0.0:
+            logger.info('Ignoring split {} with non-positive time {} for node {}, pilot {}'.\
+                        format(split_id+1, split_time, node_index+1, callsign))
+            return None
+
+        split_speed = round(distance / float(split_time), 2) if distance > 0.0 else None
+        split_time_str = RHUtils.format_split_time_to_str(split_time, self._racecontext.serverconfig.get_item('UI', 'timeFormat'))
+        logger.info('Split pass record: Node {}, pilot {}, lap {}, split {}, time={}, speed={}' \
+            .format(node_index+1, callsign, lap_id+1, split_id+1, split_time_str, \
+                    ('{0:.2f}'.format(split_speed) if split_speed is not None else 'None')))
+
+        split_data = {
+            'node_index': node_index,
+            'pilot_id': pilot_id,
+            'lap_id': lap_id,
+            'split_id': split_id,
+            'split_time_stamp': split_time_stamp,
+            'split_time': split_time,
+            'split_time_formatted': split_time_str,
+            'split_speed': split_speed,
+            'time_callout_flag': time_callout,
+            'speed_callout_flag': speed_callout,
+            'name_callout_flag': name_callout
+        }
+
+        pilot_done_flag = bool(self.get_node_finished_flag(node_index))
+        self._racecontext.rhdata.add_lapSplit(dict(split_data, split_speed=None) if pilot_done_flag else split_data)
+        self._racecontext.rhui.emit_split_pass_info(split_data)
+        return split_data
+
+    def add_split(self, node_index, split_id, split_time_stamp, distance=0.0, \
+                  time_callout=False, speed_callout=False, name_callout=False):
+        '''Records a split pass on a seat of the running race, at split_time_stamp (ms since the race start),
+           for split sources other than secondary timers. Returns the split data, or None if the pass is
+           ignored (race not running, no pilot on the seat, or the split is out of order).'''
+        if self.race_status != RaceStatus.RACING:
+            logger.info('Ignoring split {} for node {} because race not running'.format(split_id+1, node_index+1))
+            return None
+        pilot_id = self._racecontext.rhdata.get_pilot_from_heatNode(self.current_heat, node_index)
+        if pilot_id == RHUtils.PILOT_ID_NONE:
+            logger.info('Split pass record dismissed: Node: {}, no pilot on node'.format(node_index+1))
+            return None
+        lap_id, base_time_stamp = self.get_split_base_time_stamp(node_index, split_id)
+        if base_time_stamp is None:
+            return None
+        return self.record_split(node_index, pilot_id, lap_id, split_id, split_time_stamp, base_time_stamp, \
+                                 distance, time_callout, speed_callout, name_callout)
+
     def get_splits(self, node_idx, lap_id):
-        splits = []
+        # splits of available secondary split timers, plus any other split recorded in this race
+        split_ids = set()
         if self._racecontext.cluster:
             for secondary_index in range(len(self._racecontext.cluster.secondaries)):
                 if self._racecontext.cluster.isSplitSecondaryAvailable(secondary_index):
-                    split = self._racecontext.rhdata.get_lapSplit_by_params(node_idx, lap_id, secondary_index)
-                    if split:
-                        # rebuild the formatted time
-                        split_payload = {
-                            'split_id': secondary_index,
-                            'split_raw': split.split_time,
-                            'split_time': RHUtils.format_split_time_to_str(split.split_time, \
-                                        self._racecontext.serverconfig.get_item('UI', 'timeFormat')),
-                            'split_speed': '{0:.2f}'.format(split.split_speed) if split.split_speed is not None else None
-                        }
-                    else:
-                        split_payload = {
-                            'split_id': secondary_index,
-                            'split_time': '-'
-                        }
-                    splits.append(split_payload)
+                    split_ids.add(secondary_index)
+        split_ids.update(split.split_id for split in self._racecontext.rhdata.get_lapSplits())
+        splits = []
+        for split_id in sorted(split_ids):
+            split = self._racecontext.rhdata.get_lapSplit_by_params(node_idx, lap_id, split_id)
+            if split:
+                # rebuild the formatted time
+                split_payload = {
+                    'split_id': split_id,
+                    'split_raw': split.split_time,
+                    'split_time': RHUtils.format_split_time_to_str(split.split_time, \
+                                self._racecontext.serverconfig.get_item('UI', 'timeFormat')),
+                    'split_speed': '{0:.2f}'.format(split.split_speed) if split.split_speed is not None else None
+                }
+            else:
+                split_payload = {
+                    'split_id': split_id,
+                    'split_time': '-'
+                }
+            splits.append(split_payload)
         return splits
 
     def add_split_speed_record(self, split_data):
