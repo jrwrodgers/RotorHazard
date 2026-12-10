@@ -1985,6 +1985,14 @@ class RHUI():
         '''Emits to the given client whether it is the tab that plays audio on its machine.'''
         self._socket.emit('audio_owner', {'owner': owner_flag}, to=sid)
 
+    def emit_speech_announcer(self, sid, announcer_flag, enabled_flag):
+        '''Emits to the given client whether it is the page that sends callouts to the speech service.'''
+        self._socket.emit('speech_announcer', {'announcer': announcer_flag, 'enabled': enabled_flag}, to=sid)
+
+    def emit_callouts_muted(self, sid, muted_flag):
+        '''Emits to the given client whether to leave callouts to the speech service, as its machine runs the announcer.'''
+        self._socket.emit('callouts_muted', {'muted': muted_flag}, to=sid)
+
     def emit_phonetic_split(self, split_data, **params):
         '''Emits phonetic split-pass data.'''
         name_callout_flag = split_data.get('name_callout_flag', True)

@@ -254,6 +254,13 @@ Indicator beeps are very short tones that give feedback on how the timer is work
 
 If you select "Use MP3 Tones instead of synthetic tones" then the '.mp3' files at "src/server/static/audio" will be used to play the tones. (This is necessary on some web browsers and operating systems.)
 
+##### Speech Service
+Voice callouts can instead be spoken by a speech service running on the network (such as a Kokoro text-to-speech server connected to the venue's speakers), so that they are heard once for the whole event rather than from each browser. Set this up in the *Audio Control* panel on the *Run* or *Settings* page: set "Speech Output" to "Speech Service (Kokoro)", enter the service's address as reached from the timer (for example `192.168.1.50:8765`), then choose a voice and speed. "Test" sends a sample callout. Unlike the other *Audio Control* settings, these are kept on the timer and apply to all devices. While the speech service is selected, the browser's voice select, voice volume, rate and pitch are hidden, as the service's voice and speed are used instead.
+
+The service is fed by one *Run* page: the most recently viewed one, on any device. If that page is closed, another open *Run* page takes over. The *Audio Control* panel on the *Run* page shows whether it is the page sending callouts. That page still builds the callouts from its own *Audio Control* settings (which announcements are on, callout language, and so on). Tones and indicator beeps still play in the browser. Other tabs on the same device leave callouts to the speech service, while other devices keep speaking callouts through their own browsers as before.
+
+The service receives each callout as an HTTP `POST` to `/callout` (or to the path given in the address) with a JSON body of `text`, `voice`, `speed` and `block`, and provides its voice list at `/voices`.
+
 #### Event Actions
 Extend and personalize your timer's behavior by attaching *Effects* to *Events*. The timer generates an *Event* on race start, lap recorded, pilot done, etc. *Effects* are behaviors that can be triggered. Each effect may have parameters which can be configured.
 

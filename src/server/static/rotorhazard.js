@@ -15,17 +15,6 @@ const MAX_LOG_VOLUME = 1.0;
 const LEADER_FLAG_CHAR = 'L';
 const WINNER_FLAG_CHAR = 'W';
 
-const VOICE_OUTPUT_BROWSER = 'browser';
-const VOICE_OUTPUT_SPEECH_SERVICE = 'speech_service';
-const KOKORO_DEFAULT_VOICE = 'af_sarah';
-
-function normalizeVoiceOutputMode(mode) {
-	if (mode === 'speech_service_direct') {
-		return VOICE_OUTPUT_SPEECH_SERVICE;
-	}
-	return mode;
-}
-
 // Display sync warning above (ms)
 const SYNC_WARNING_THRESHOLD_1 = 2;
 const SYNC_WARNING_THRESHOLD_3 = 10;
@@ -51,6 +40,13 @@ var audioOwnerFlag = true;
 var audioOwnerConfirmed = false;
 var audioOwnerReplyTimer = null;
 const AUDIO_OWNER_REPLY_TIMEOUT_MS = 5000;
+// true on pages that may send callouts to the speech service (the Run page sets it)
+var speechAnnouncerPageFlag = false;
+// set by the server: whether this page is the event's announcer, and whether the speech service is on
+var speechAnnouncerOwnFlag = false;
+var speechServiceEnabledFlag = false;
+// set by the server while the announcer runs on this machine, so this tab leaves callouts to the speech service
+var speechCalloutsMutedFlag = false;
 var reloading = false;
 
 /* global functions */
@@ -610,72 +606,32 @@ function playWinnerTone() {
 	}
 };
 
-function isSpeechServiceMode() {
-	return normalizeVoiceOutputMode(rotorhazard.voice_output_mode) === VOICE_OUTPUT_SPEECH_SERVICE;
-}
-
-function buildSpeechServicePayload(text) {
-	var speed = parseFloat(rotorhazard.voice_rate);
-	if (isNaN(speed)) {
-		speed = 1.0;
-	}
-	speed = Math.max(0.5, Math.min(2.0, speed));
-	return {
-		text: text,
-		voice: rotorhazard.speech_service_voice || KOKORO_DEFAULT_VOICE,
-		speed: speed,
-		block: 'none'
-	};
-}
-
-function isSpeakQueueBlocking() {
-	return !isSpeechServiceMode() && $().articulate('isSpeaking');
-}
-
-function extractSpeakText(obj) {
-	if (typeof obj !== 'string') {
-		return '';
-	}
-	var text = obj;
-	if (text.indexOf('<') >= 0) {
-		var el = document.createElement('div');
-		el.innerHTML = text;
-		text = el.textContent || el.innerText || '';
-	}
-	return text.trim();
-}
-
-function speakViaService(text) {
-	var address = (rotorhazard.speech_service_address || '').trim();
-	if (!text || !address) {
-		return false;
-	}
-	if (typeof socket !== 'undefined' && socket) {
-		socket.emit('speak_service', Object.assign({address: address}, buildSpeechServicePayload(text)));
-		return true;
-	}
-	return false;
-}
-
 function doSpeak(obj) {
-	var speakObj = obj;
 	if (obj.startsWith(LEADER_FLAG_CHAR)) {
-		speakObj = obj.substring(1);
-		playLeaderTone();
+		obj = obj.substring(1);
+		if (audioAllowed()) {
+			playLeaderTone();
+		}
 	}
 	else if (obj.startsWith(WINNER_FLAG_CHAR)) {
-		speakObj = obj.substring(1);
-		playWinnerTone();
+		obj = obj.substring(1);
+		if (audioAllowed()) {
+			playWinnerTone();
+		}
 	}
-	if (!rotorhazard.voice_volume || rotorhazard.voice_volume <= MIN_LOG_VOL_LIM) {
+	if (speechServiceSendFlag()) {  // the announcer page sends callouts to the speech service instead
+		var text = speechTextOf(obj);
+		if (text.length > 0) {
+			socket.emit('speak_service', {'text': text});
+			return true;
+		}
 		return false;
 	}
-	if (isSpeechServiceMode()) {
-		return speakViaService(extractSpeakText(speakObj));
-	}
-	if (speakObj.length > 0) {
-		$(speakObj).articulate('setVoice','name', rotorhazard.voice_language).articulate('speak');
-		return true;
+	if (rotorhazard.voice_volume && rotorhazard.voice_volume > MIN_LOG_VOL_LIM) {
+		if (obj.length > 0) {
+			$(obj).articulate('setVoice','name', rotorhazard.voice_language).articulate('speak');
+			return true;
+		}
 	}
 	return false;
 };
@@ -745,18 +701,121 @@ function audioWasOwner() {
 	}
 };
 
+// Gives true if this page sends its callouts to the speech service: it is the announcer and the service is on
+function speechServiceSendFlag() {
+	return speechAnnouncerOwnFlag && speechServiceEnabledFlag;
+};
+
+// Gives the plain text of a callout; parsed in an inert document, so markup in names cannot run
+function speechTextOf(obj) {
+	var doc = new DOMParser().parseFromString(obj, 'text/html');
+	return (doc.body.textContent || '').replace(/\s+/g, ' ').trim();
+};
+
+// Claims the speech-service announcer role for this page; an active claim takes over, a passive one only registers
+function claimAnnouncer(active) {
+	if (!speechAnnouncerPageFlag || !socket || !socket.connected) {
+		return;
+	}
+	if (active && speechAnnouncerOwnFlag) {
+		return;
+	}
+	socket.emit('claim_announcer', {'active': active});
+};
+
+function updateSpeechAnnouncerStatus() {
+	var status_el = $('#speech-announcer-status');
+	if (!speechServiceEnabledFlag) {
+		status_el.hide();
+	} else if (speechAnnouncerOwnFlag) {
+		status_el.text(__('Callouts from this page are spoken by the speech service.')).show();
+	} else {
+		status_el.text(__('Another Run page is sending callouts to the speech service.')).show();
+	}
+};
+
+// Speech Output rows of the Audio Control panel; saved on the server, as they apply to all devices
+function initSpeechOutputSettings() {
+	var output_select = $('#set_speech_output');
+	if (!output_select.length) {
+		return;
+	}
+	function save_setting(key, value) {
+		socket.emit('set_config', {'section': 'GENERAL', 'key': key, 'value': value});
+	}
+	function service_selected() {
+		return output_select.val() == 'service';
+	}
+	function show_rows() {
+		$('.speech-service-only').toggle(service_selected());
+		$('.speech-browser-only').toggle(!service_selected());
+	}
+	function load_voices() {
+		var voice_select = $('#set_speech_service_voice');
+		var cur_voice = voice_select.val();
+		$('#speech_service_voice_status').text(__('Loading...'));
+		socket.emit('get_speech_service_voices', function (reply) {
+			var voices = (reply && reply.voices) ? reply.voices : [];
+			voice_select.empty();
+			var found_flag = false;
+			for (var i = 0; i < voices.length; i++) {
+				var label = voices[i].name + (voices[i].lang ? ' (' + voices[i].lang + ')' : '');
+				voice_select.append($('<option>').val(voices[i].name).text(label));
+				if (voices[i].name == cur_voice) {
+					found_flag = true;
+				}
+			}
+			if (cur_voice && !found_flag) {
+				voice_select.prepend($('<option>').val(cur_voice).text(cur_voice));
+			}
+			voice_select.val(cur_voice);
+			$('#speech_service_voice_status').text((reply && reply.error) ?
+				__('Could not load voices') + ': ' + reply.error : '');
+		});
+	}
+	function load_voices_if_set() {
+		if (service_selected() && $('#set_speech_service_address').val().trim()) {
+			load_voices();
+		}
+	}
+
+	show_rows();
+	rhui.updateRangeValue($('#set_speech_service_speed'));
+	load_voices_if_set();
+
+	output_select.on('change', function () {
+		save_setting('SPEECH_SERVICE_ENABLED', service_selected());
+		show_rows();
+		load_voices_if_set();
+	});
+	$('#set_speech_service_address').on('change', function () {
+		save_setting('SPEECH_SERVICE_ADDRESS', $(this).val().trim());
+		setTimeout(load_voices_if_set, 500);  // after the new address is saved
+	});
+	$('#set_speech_service_voice').on('change', function () {
+		save_setting('SPEECH_SERVICE_VOICE', $(this).val());
+	});
+	$('#set_speech_service_speed').on('input', function () {
+		rhui.updateRangeValue($(this));
+	}).on('change', function () {
+		save_setting('SPEECH_SERVICE_SPEED', Number($(this).val()));
+	});
+	$('#speech_service_voices_btn').on('click', load_voices);
+	$('#speech_service_test_btn').on('click', function () {
+		socket.emit('test_speech_service', function (reply) {
+			if (reply && reply.error) {
+				push_message(reply.error);
+			}
+		});
+	});
+};
+
 function speak(obj, priority) {
-	if (!audioAllowed()) {
+	if (!speechServiceSendFlag() && (!audioAllowed() || speechCalloutsMutedFlag)) {
 		return;
 	}
 	if (typeof(priority)=='undefined')
 		priority = false;
-
-	// Kokoro queues callouts server-side; skip browser speak queue.
-	if (isSpeechServiceMode()) {
-		doSpeak(obj);
-		return;
-	}
 
 	if (priority) {
 		speakObjsQueue.unshift(obj);
@@ -1253,9 +1312,6 @@ var rotorhazard = {
 	language_strings: {},
 	interface_language: '',
 	// text-to-speech callout options
-	voice_output_mode: VOICE_OUTPUT_BROWSER, // browser or Kokoro speech service
-	speech_service_address: '', // host:port for speech service, e.g. 127.0.0.1:8765
-	speech_service_voice: KOKORO_DEFAULT_VOICE, // voice id for speech service
 	voice_string_language: 'match-timer', // text source language
 	voice_language: '', // speech synthesis engine (browser-supplied)
 	voice_volume: 1.0, // voice call volume
@@ -1337,83 +1393,7 @@ var rotorhazard = {
 			return (this.deferred.running || this.race.running);
 		}
 	},
-	updateSpeechOutputUI: function() {
-		var speechMode = isSpeechServiceMode();
-		$('.voice-browser-only').toggle(!speechMode);
-		$('.voice-speech-service-only').toggle(speechMode);
-	},
-	populateSpeechOutputSettings: function() {
-		if ($('#set_voice_output_mode').length) {
-			var mode = normalizeVoiceOutputMode(rotorhazard.voice_output_mode || VOICE_OUTPUT_BROWSER);
-			if (mode !== rotorhazard.voice_output_mode) {
-				rotorhazard.voice_output_mode = mode;
-				rotorhazard.saveData();
-			}
-			$('#set_voice_output_mode').val(mode);
-		}
-		if ($('#set_speech_service_address').length) {
-			$('#set_speech_service_address').val(rotorhazard.speech_service_address || '');
-		}
-		if ($('#set_speech_service_voice').length) {
-			$('#set_speech_service_voice').val(rotorhazard.speech_service_voice || KOKORO_DEFAULT_VOICE);
-		}
-		this.updateSpeechOutputUI();
-		if (isSpeechServiceMode()) {
-			this.loadSpeechServiceVoices();
-		}
-	},
-	loadSpeechServiceVoices: function(callback) {
-		var address = (rotorhazard.speech_service_address || '').trim();
-		var select = $('#set_speech_service_voice');
-		if (!address || !select.length) {
-			if (callback) {
-				callback(false);
-			}
-			return;
-		}
-		if (typeof socket === 'undefined' || !socket) {
-			if (callback) {
-				callback(false);
-			}
-			return;
-		}
-		select.empty();
-		select.append($('<option>').val('').text(__('Loading...')));
-		socket.emit('get_speech_service_voices', {address: address}, function(data) {
-			var voices = (data && data.voices) ? data.voices : [];
-			var curVal = rotorhazard.speech_service_voice || KOKORO_DEFAULT_VOICE;
-			select.empty();
-			if (!voices.length) {
-				select.append($('<option>').val(curVal).text(curVal));
-				select.val(curVal);
-				if (callback) {
-					callback(false);
-				}
-				return;
-			}
-			for (var i = 0; i < voices.length; i++) {
-				var voice = voices[i];
-				var label = voice.name;
-				if (voice.lang) {
-					label += ' (' + voice.lang + ')';
-				}
-				select.append($('<option>').val(voice.name).text(label));
-			}
-			select.val(curVal);
-			if (!select.val()) {
-				select.val(voices[0].name);
-				rotorhazard.speech_service_voice = select.val();
-				rotorhazard.saveData();
-			}
-			if (callback) {
-				callback(true);
-			}
-		});
-	},
 	rhStorageItems : [
-		{ name: 'rotorhazard.voice_output_mode', getVal: function() {return rotorhazard.voice_output_mode;}, setVal: function(val) {rotorhazard.voice_output_mode = normalizeVoiceOutputMode(parseJsonStr(val));}, isAudio: true },
-		{ name: 'rotorhazard.speech_service_address', getVal: function() {return rotorhazard.speech_service_address;}, setVal: function(val) {rotorhazard.speech_service_address = parseJsonStr(val);}, isAudio: true },
-		{ name: 'rotorhazard.speech_service_voice', getVal: function() {return rotorhazard.speech_service_voice;}, setVal: function(val) {rotorhazard.speech_service_voice = parseJsonStr(val);}, isAudio: true },
 		{ name: 'rotorhazard.voice_string_language', getVal: function() {return rotorhazard.voice_string_language;}, setVal: function(val) {rotorhazard.voice_string_language = parseJsonStr(val);}, isAudio: true },
 		{ name: 'rotorhazard.voice_language', getVal: function() {return rotorhazard.voice_language;}, setVal: function(val) {rotorhazard.voice_language = parseJsonStr(val);}, isAudio: true },
 		{ name: 'rotorhazard.voice_volume', getVal: function() {return rotorhazard.voice_volume;}, setVal: function(val) {rotorhazard.voice_volume = parseJsonStr(val);}, isAudio: true },
@@ -1837,35 +1817,6 @@ function get_default_articulate_voice() {
 	return null;
 }
 
-function initSpeechOutputSettings() {
-	if (!$('#set_voice_output_mode').length) {
-		return;
-	}
-	rotorhazard.populateSpeechOutputSettings();
-	$('#set_voice_output_mode').off('change.speechOutput').on('change.speechOutput', function() {
-		rotorhazard.voice_output_mode = $(this).val();
-		rotorhazard.saveData();
-		rotorhazard.updateSpeechOutputUI();
-		if (isSpeechServiceMode()) {
-			rotorhazard.loadSpeechServiceVoices();
-		}
-	});
-	$('#set_speech_service_address').off('change.speechOutput').on('change.speechOutput', function() {
-		rotorhazard.speech_service_address = $(this).val().trim();
-		rotorhazard.saveData();
-		if (isSpeechServiceMode()) {
-			rotorhazard.loadSpeechServiceVoices();
-		}
-	});
-	$('#set_speech_service_voice').off('change.speechOutput').on('change.speechOutput', function() {
-		rotorhazard.speech_service_voice = $(this).val();
-		rotorhazard.saveData();
-	});
-	$('#refresh_speech_service_voices').off('click.speechOutput').on('click.speechOutput', function() {
-		rotorhazard.loadSpeechServiceVoices();
-	});
-}
-
 // restore local settings
 rotorhazard.voice_language = get_default_articulate_voice();  // set initial default voice
 rotorhazard.restoreData();
@@ -1879,8 +1830,6 @@ if (typeof jQuery != 'undefined') {
 
 if (typeof jQuery != 'undefined') {
 jQuery(document).ready(function($){
-	initSpeechOutputSettings();
-
 	// display admin options
 	if (rotorhazard.admin) {
 		$('*').removeClass('admin-hide');
@@ -2002,12 +1951,22 @@ jQuery(document).ready(function($){
 	socket.on('connect', function () {
 		audioOwnerConfirmed = false;
 		claimAudio(audioWasOwner() || document.visibilityState == 'visible');
+		speechAnnouncerOwnFlag = false;
+		speechCalloutsMutedFlag = false;
+		claimAnnouncer(document.visibilityState == 'visible');
+	});
+
+	socket.on('callouts_muted', function (msg) {
+		speechCalloutsMutedFlag = Boolean(msg.muted);
+		if (speechCalloutsMutedFlag && !speechServiceSendFlag()) {
+			clearSpeakQueue();
+		}
 	});
 
 	socket.on('audio_owner', function (msg) {
 		clearTimeout(audioOwnerReplyTimer);
 		audioOwnerConfirmed = true;
-		if (audioOwnerFlag && !msg.owner) {  // another tab took over
+		if (audioOwnerFlag && !msg.owner && !speechServiceSendFlag()) {  // another tab took over
 			clearSpeakQueue();
 		}
 		audioOwnerFlag = Boolean(msg.owner);
@@ -2016,25 +1975,34 @@ jQuery(document).ready(function($){
 		} catch (e) {}
 	});
 
+	initSpeechOutputSettings();
+
+	// the speech service is fed by one Run page for the whole event: the most recently viewed one
+	socket.on('speech_announcer', function (msg) {
+		var was_sending = speechServiceSendFlag();
+		speechAnnouncerOwnFlag = Boolean(msg.announcer);
+		speechServiceEnabledFlag = Boolean(msg.enabled);
+		if (was_sending != speechServiceSendFlag()) {  // queued callouts were meant for the other output
+			clearSpeakQueue();
+		}
+		updateSpeechAnnouncerStatus();
+	});
+
 	$(document).on('visibilitychange', function () {
 		if (document.visibilityState == 'visible') {
 			claimAudio(true);
+			claimAnnouncer(true);
 		}
 	});
 
 	$(window).on('focus', function () {
 		claimAudio(true);
+		claimAnnouncer(true);
 	});
 
 	globalAudioCtx.addEventListener('statechange', function () {
 		if (globalAudioCtx.state == 'running' && document.visibilityState == 'visible') {
 			claimAudio(true);
-		}
-	});
-
-	socket.on('connect', function() {
-		if (isSpeechServiceMode() && $('#set_speech_service_voice').length) {
-			rotorhazard.loadSpeechServiceVoices();
 		}
 	});
 
@@ -2095,8 +2063,14 @@ jQuery(document).ready(function($){
 		if (speakQueuePausedFlag) {
 			return;
 		}
+		if (speechServiceSendFlag()) {  // the speech service queues callouts itself, so send them all now
+			while (speakObjsQueue.length > 0) {
+				doSpeak(speakObjsQueue.shift());
+			}
+			return;
+		}
 		if (speakObjsQueue.length > 0) {
-			var isSpeakingFlag = isSpeakQueueBlocking();
+			var isSpeakingFlag = $().articulate('isSpeaking');
 			if (checkSpeakQueueFlag) {
 				if (!isSpeakingFlag) {
 					var obj = speakObjsQueue.shift();

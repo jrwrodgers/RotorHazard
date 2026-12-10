@@ -64,7 +64,8 @@ import functools
 import signal
 import werkzeug
 import urllib3
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
+import gevent.queue
 
 from flask import Flask, send_from_directory, request, make_response, Response, templating, redirect, abort, copy_current_request_context
 from flask.blueprints import Blueprint
@@ -262,6 +263,15 @@ AUDIO_HANDOFF_GRACE_SECS = 2  # wait before promoting another tab, so a refreshi
 AudioClaimants = {}
 AudioOwners = {}
 AudioHandoffPending = set()
+# speech-service announcer: one Run page for the whole event sends callouts to the speech service;
+#  socket ids of claiming pages (most recent claim last), the one told it is the announcer,
+#  and whether a hand-off grace period is running
+AnnouncerClaimants = []
+AnnouncerAddrs = {}  # claimant socket id -> client address
+#  'muted_addr' is the machine whose other tabs leave callouts to the speech service
+AnnouncerState = {'sid': None, 'handoff_pending': False, 'muted_addr': None}
+SPEECH_SERVICE_TIMEOUT_SECS = 5.0
+SPEECH_SERVICE_DEFAULT_VOICE = 'af_sarah'
 
 ERROR_REPORT_INTERVAL_SECS = 600  # delay between comm-error reports to log
 
@@ -813,61 +823,6 @@ def render_viewImg(img_filename):
         return send_from_directory(img_folder_path, img_filename)
     abort(404)
 
-KOKORO_DEFAULT_VOICE = 'af_sarah'
-
-def _get_speech_service_base_url(address):
-    '''Base URL (scheme + host + port) for Kokoro voice service.'''
-    if not address:
-        return ''
-    if not address.startswith('http://') and not address.startswith('https://'):
-        address = 'http://' + address
-    parsed = urlparse(address.strip().rstrip('/'))
-    return urlunparse((parsed.scheme, parsed.netloc, '', '', '', '')).rstrip('/')
-
-def _build_speech_service_callout_url(address):
-    '''Build Kokoro callout URL; uses address path if present, else /callout.'''
-    if not address:
-        return ''
-    if not address.startswith('http://') and not address.startswith('https://'):
-        address = 'http://' + address
-    parsed = urlparse(address.strip())
-    if parsed.path and parsed.path != '/':
-        return address.strip().rstrip('/')
-    base = urlunparse((parsed.scheme, parsed.netloc, '', '', '', '')).rstrip('/')
-    return base + '/callout'
-
-def _fetch_speech_service_voices(data):
-    '''GET /voices from Kokoro voice service; returns requests Response.'''
-    if not data:
-        raise ValueError('Bad request')
-    address = (data.get('address') or '').strip()
-    if not address:
-        raise ValueError('Missing address')
-    voices_url = _get_speech_service_base_url(address) + '/voices'
-    return requests.get(voices_url, timeout=5.0)
-
-def _forward_speech_service_request(data):
-    '''POST speech callout to Kokoro voice service; returns requests Response.'''
-    if not data:
-        raise ValueError('Bad request')
-    address = (data.get('address') or '').strip()
-    text = data.get('text')
-    if not address or not text:
-        raise ValueError('Missing address or text')
-    address = _build_speech_service_callout_url(address)
-    try:
-        speed = float(data.get('speed', 1.0))
-    except (TypeError, ValueError):
-        speed = 1.0
-    speed = max(0.5, min(2.0, speed))
-    payload = {
-        'text': text,
-        'voice': data.get('voice') or KOKORO_DEFAULT_VOICE,
-        'speed': speed,
-        'block': data.get('block') or 'none'
-    }
-    return requests.post(address, json=payload, timeout=5.0)
-
 # Redirect routes (Previous versions/Delta 5)
 @APP.route('/race')
 def redirect_race():
@@ -940,6 +895,7 @@ def disconnect_handler(*args):
     '''Emit disconnect event.'''
     logger.debug('Client disconnected')
     release_audio_claim(request.remote_addr, request.sid, True)
+    release_announcer_claim(request.sid, True)
 
 # Cluster events
 
@@ -3262,6 +3218,8 @@ def on_set_config(data):
         check_default_admin_creds_warning()
     if data['section'] == 'GENERAL' and data['key'] == 'AUDIO_SINGLE_TAB':
         refresh_audio_owners()
+    if data['section'] == 'GENERAL' and data['key'] in ('SPEECH_SERVICE_ENABLED', 'SPEECH_SERVICE_ADDRESS'):
+        update_announcer(notify_all=True)  # whether the announcer sends to the service may have changed
     event_value = data['value']
     if data['section'] == 'GENERAL' and data['key'] == 'SECONDARIES' and isinstance(event_value, list):
         event_value = mask_secondary_passwords(event_value)
@@ -3345,6 +3303,7 @@ def on_set_config_section(data):
         check_default_admin_creds_warning()
     if data['section'] == 'GENERAL':
         refresh_audio_owners()
+        update_announcer(notify_all=True)
     event_value = data['value']
     if data['section'] == 'GENERAL' and isinstance(event_value, dict) and isinstance(event_value.get('SECONDARIES'), list):
         event_value = dict(event_value, SECONDARIES=mask_secondary_passwords(event_value['SECONDARIES']))
@@ -3435,6 +3394,8 @@ def on_claim_audio(data=None):
     if active:
         AudioHandoffPending.discard(addr)
     update_audio_owner(addr, request.sid)
+    if addr is not None and addr == AnnouncerState['muted_addr']:
+        RaceContext.rhui.emit_callouts_muted(request.sid, True)
 
 @SOCKET_IO.on('release_audio')
 @catchLogExceptionsWrapper
@@ -3522,31 +3483,6 @@ def get_callout_pilot_args(data):
         logger.warning("Error in 'get_callout_pilot_args': {}".format(ex))
         return {}
 
-@SOCKET_IO.on('get_speech_service_voices')
-@catchLogExceptionsWrapper
-def on_get_speech_service_voices(data):
-    '''Fetch available voices from Kokoro voice service.'''
-    try:
-        resp = _fetch_speech_service_voices(data)
-        resp.raise_for_status()
-        return resp.json()
-    except requests.RequestException as ex:
-        logger.warning('Speech service voices error: {}'.format(ex))
-        return {'voices': [], 'error': str(ex)}
-    except ValueError as ex:
-        return {'voices': [], 'error': str(ex)}
-
-@SOCKET_IO.on('speak_service')
-@catchLogExceptionsWrapper
-def on_speak_service(data):
-    '''Forward speech callout to external speech service (socket.io transport).'''
-    try:
-        _forward_speech_service_request(data)
-    except ValueError:
-        pass
-    except requests.RequestException as ex:
-        logger.warning('Speech service proxy error: {}'.format(ex))
-
 @SOCKET_IO.on('play_callout_text')
 @requires_socketio_auth
 @catchLogExcWithDBWrapper
@@ -3578,6 +3514,197 @@ def get_callout_text(data):
     message = RHData.doReplace(RHAPI, callout_str, args, True, delay_sec_holder)
     # send to the requesting socket only; 'text' is a list for '%PILOTS_INTERVAL_#_SECS%'
     emit('callout_text', {'callout': callout_str, 'text': message})
+
+def get_speech_service_urls():
+    '''Gives the speech service's 'voices' and 'callout' URLs, or None if no usable address is set.
+    An address with a path names the callout URL itself; otherwise '/callout' is used.'''
+    address = str(RaceContext.serverconfig.get_item('GENERAL', 'SPEECH_SERVICE_ADDRESS') or '').strip()
+    if not address:
+        return None
+    if '://' not in address:
+        address = 'http://' + address
+    parsed = urlparse(address)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return None
+    base_url = '{}://{}'.format(parsed.scheme, parsed.netloc)
+    path = parsed.path.rstrip('/')
+    return {'voices': base_url + '/voices', 'callout': base_url + (path if path else '/callout')}
+
+def speech_service_enabled():
+    '''True if callouts go to the speech service: it is turned on and has a usable address.'''
+    return bool(RaceContext.serverconfig.get_item('GENERAL', 'SPEECH_SERVICE_ENABLED')) and \
+        get_speech_service_urls() is not None
+
+SpeechServiceQueue = gevent.queue.Queue()
+SpeechServiceWorker = {'greenlet': None}
+
+def queue_speech_service_callout(text):
+    '''Queues a callout for the speech service; one worker sends them in order, off the caller's greenlet.'''
+    SpeechServiceQueue.put(text)
+    worker = SpeechServiceWorker['greenlet']
+    if worker is None or worker.dead:
+        SpeechServiceWorker['greenlet'] = gevent.spawn(speech_service_worker)
+
+def speech_service_worker():
+    '''Sends queued callouts to the speech service one at a time, then ends when the queue is empty.'''
+    while True:
+        try:
+            text = SpeechServiceQueue.get_nowait()
+        except gevent.queue.Empty:
+            return
+        send_to_speech_service(text)
+
+def send_to_speech_service(text):
+    '''Posts a callout to the speech service, with the voice and speed from the server settings.'''
+    urls = get_speech_service_urls()
+    if not urls:
+        return
+    try:
+        speed = float(RaceContext.serverconfig.get_item('GENERAL', 'SPEECH_SERVICE_SPEED'))
+    except (TypeError, ValueError):
+        speed = 1.0
+    payload = {
+        'text': text,
+        'voice': RaceContext.serverconfig.get_item('GENERAL', 'SPEECH_SERVICE_VOICE') or SPEECH_SERVICE_DEFAULT_VOICE,
+        'speed': max(0.5, min(2.0, speed)),
+        'block': 'none'
+    }
+    try:
+        resp = requests.post(urls['callout'], json=payload, timeout=SPEECH_SERVICE_TIMEOUT_SECS)
+        resp.raise_for_status()
+    except requests.RequestException as ex:
+        logger.warning("Speech service callout failed: {}".format(ex))
+    except Exception:
+        logger.exception("Error sending callout to speech service")
+
+@SOCKET_IO.on('claim_announcer')
+@requires_socketio_auth
+@catchLogExceptionsWrapper
+def on_claim_announcer(data=None):
+    '''Registers a Run page as a speech-service announcer claimant; an active claim makes it the announcer.'''
+    active = bool(data.get('active')) if isinstance(data, dict) else False
+    sid = request.sid
+    if sid in AnnouncerClaimants:
+        if active:
+            AnnouncerClaimants.remove(sid)
+            AnnouncerClaimants.append(sid)
+    elif active:
+        AnnouncerClaimants.append(sid)
+    else:
+        AnnouncerClaimants.insert(0, sid)
+    AnnouncerAddrs[sid] = request.remote_addr
+    if active:
+        AnnouncerState['handoff_pending'] = False
+    update_announcer(sid)
+
+@SOCKET_IO.on('release_announcer')
+@catchLogExceptionsWrapper
+def on_release_announcer(*args):
+    '''Removes the page from the announcer claimants.'''
+    release_announcer_claim(request.sid, False)
+
+def release_announcer_claim(sid, grace_flag):
+    '''Removes a page from the announcer claimants, handing the role on if it was the announcer.'''
+    if sid not in AnnouncerClaimants:
+        return
+    AnnouncerClaimants.remove(sid)
+    AnnouncerAddrs.pop(sid, None)
+    if AnnouncerState['sid'] == sid:
+        AnnouncerState['sid'] = None
+        if grace_flag and AnnouncerClaimants:
+            AnnouncerState['handoff_pending'] = True
+            gevent.spawn_later(AUDIO_HANDOFF_GRACE_SECS, finish_announcer_handoff)
+            return
+    update_announcer()
+
+@catchLogExceptionsWrapper
+def finish_announcer_handoff():
+    '''Promotes the most recent remaining claimant once the hand-off grace period ends.'''
+    AnnouncerState['handoff_pending'] = False
+    update_announcer()
+
+def update_announcer(reply_sid=None, notify_all=False):
+    '''Makes the most recent claimant the announcer, telling the pages whose state changed.'''
+    if not AnnouncerClaimants:
+        AnnouncerState['sid'] = None
+        AnnouncerState['handoff_pending'] = False
+        refresh_callout_mutes()
+        return
+    enabled_flag = speech_service_enabled()
+    prev_sid = AnnouncerState['sid']
+    told_sids = set()
+    if not AnnouncerState['handoff_pending'] and AnnouncerClaimants[-1] != prev_sid:
+        AnnouncerState['sid'] = AnnouncerClaimants[-1]
+        RaceContext.rhui.emit_speech_announcer(AnnouncerState['sid'], True, enabled_flag)
+        told_sids.add(AnnouncerState['sid'])
+        if prev_sid in AnnouncerClaimants:
+            RaceContext.rhui.emit_speech_announcer(prev_sid, False, enabled_flag)
+            told_sids.add(prev_sid)
+    notify_sids = list(AnnouncerClaimants) if notify_all else [reply_sid] if reply_sid else []
+    for sid in notify_sids:
+        if sid not in told_sids:
+            RaceContext.rhui.emit_speech_announcer(sid, sid == AnnouncerState['sid'], enabled_flag)
+    refresh_callout_mutes()
+
+def refresh_callout_mutes():
+    '''Tells the audio tabs on the announcer's machine to leave callouts to the speech service,
+    so that machine does not also speak them; tells them again when that ends.'''
+    if AnnouncerState['handoff_pending']:  # keep the mute while a refreshing announcer page reconnects
+        return
+    sid = AnnouncerState['sid']
+    muted_addr = AnnouncerAddrs.get(sid) if sid and speech_service_enabled() else None
+    prev_addr = AnnouncerState['muted_addr']
+    if muted_addr == prev_addr:
+        return
+    AnnouncerState['muted_addr'] = muted_addr
+    for addr in (prev_addr, muted_addr):
+        if addr:
+            for claimant_sid in AudioClaimants.get(addr, []):
+                RaceContext.rhui.emit_callouts_muted(claimant_sid, addr == muted_addr)
+
+@SOCKET_IO.on('speak_service')
+@requires_socketio_auth
+@catchLogExceptionsWrapper
+def on_speak_service(data):
+    '''Passes a callout from the announcer page to the speech service; other pages are ignored.'''
+    if request.sid != AnnouncerState['sid'] or not speech_service_enabled():
+        return
+    text = data.get('text') if isinstance(data, dict) else None
+    if isinstance(text, str) and text.strip():
+        queue_speech_service_callout(text.strip())
+
+@SOCKET_IO.on('test_speech_service')
+@requires_socketio_auth
+@catchLogExceptionsWrapper
+def on_test_speech_service(*args):
+    '''Sends a sample callout to the speech service, whichever page is the announcer.'''
+    if get_speech_service_urls() is None:
+        return {'error': __('No speech service address set')}
+    queue_speech_service_callout(__('Speech service test'))
+    return {}
+
+@SOCKET_IO.on('get_speech_service_voices')
+@requires_socketio_auth
+@catchLogExceptionsWrapper
+def on_get_speech_service_voices(*args):
+    '''Returns the speech service's voices to the caller, as a list of {'name', 'lang'}.'''
+    urls = get_speech_service_urls()
+    if urls is None:
+        return {'voices': [], 'error': __('No speech service address set')}
+    try:
+        resp = requests.get(urls['voices'], timeout=SPEECH_SERVICE_TIMEOUT_SECS)
+        resp.raise_for_status()
+        reply = resp.json()
+    except (requests.RequestException, ValueError) as ex:
+        logger.warning("Speech service voice list failed: {}".format(ex))
+        return {'voices': [], 'error': str(ex)}
+    voices = []
+    for voice in (reply.get('voices') if isinstance(reply, dict) else reply) or []:
+        if isinstance(voice, str):
+            voices.append({'name': voice, 'lang': ''})
+        elif isinstance(voice, dict) and isinstance(voice.get('name'), str):
+            voices.append({'name': voice['name'], 'lang': str(voice.get('lang') or '')})
+    return {'voices': voices}
 
 @SOCKET_IO.on('imdtabler_update_freqs')
 @catchLogExceptionsWrapper

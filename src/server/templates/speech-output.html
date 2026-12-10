@@ -1,0 +1,45 @@
+{# Speech output rows for the Audio Control panel on admin pages; these settings are kept on the server and apply to all devices #}
+			<li>
+				<div class="label-block">
+					<label for="set_speech_output">{{ __('Speech Output') }}</label>
+					<div class="desc">{{ __('Applies to all devices') }}</div>
+				</div>
+				<select id="set_speech_output">
+					<option value="browser" {{'selected' if not getConfig('GENERAL', 'SPEECH_SERVICE_ENABLED')}}>{{ __('Browser') }}</option>
+					<option value="service" {{'selected' if getConfig('GENERAL', 'SPEECH_SERVICE_ENABLED')}}>{{ __('Speech Service (Kokoro)') }}</option>
+				</select>
+			</li>
+			<li class="speech-service-only">
+				<div class="label-block">
+					<label for="set_speech_service_address">{{ __('Speech Service Address') }}</label>
+					<div class="desc">{{ __('As reached from the timer, such as 192.168.1.50:8765') }}</div>
+				</div>
+				<input type="text" id="set_speech_service_address" value="{{ getConfig('GENERAL', 'SPEECH_SERVICE_ADDRESS') }}" placeholder="192.168.1.50:8765">
+			</li>
+			<li class="speech-service-only">
+				<div class="label-block">
+					<label for="set_speech_service_voice">{{ __('Speech Service Voice') }}</label>
+					<div class="desc" id="speech_service_voice_status"></div>
+				</div>
+				<select id="set_speech_service_voice">
+					<option value="{{ getConfig('GENERAL', 'SPEECH_SERVICE_VOICE') }}" selected>{{ getConfig('GENERAL', 'SPEECH_SERVICE_VOICE') }}</option>
+				</select>
+			</li>
+			<li class="speech-service-only">
+				<div class="label-block">
+					<label for="set_speech_service_speed">{{ __('Speech Service Speed') }}</label>
+				</div>
+				<div class="uifield-range">
+					<input type="range" id="set_speech_service_speed" min="0.5" max="2.0" step="0.05" value="{{ getConfig('GENERAL', 'SPEECH_SERVICE_SPEED') }}" data-value-suffix="×" data-value-decimals="2">
+					<output class="uifield-range-value" id="speech_service_speed_value" for="set_speech_service_speed"></output>
+				</div>
+			</li>
+			<li class="speech-service-only">
+				<div class="label-block">
+					<label>{{ __('Speech Service') }}</label>
+				</div>
+				<div class="control-set">
+					<button type="button" id="speech_service_voices_btn">{{ __('Reload Voices') }}</button>
+					<button type="button" id="speech_service_test_btn">{{ __('Test') }}</button>
+				</div>
+			</li>

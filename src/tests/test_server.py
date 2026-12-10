@@ -1293,5 +1293,152 @@ class ServerTest(unittest.TestCase):
         text = RHData.doReplace(server.RHAPI, 'Laps %LAP_COUNT% place %POSITION_CALL% done', {}, False)
         self.assertEqual(text, 'Laps  place  done')
 
+    def speech_service_config(self, enabled=True, address='127.0.0.1:9'):
+        '''Sets the speech-service settings for one test, without saving them to disk.'''
+        general = server.RaceContext.serverconfig.config['GENERAL']
+        keys = ('SPEECH_SERVICE_ENABLED', 'SPEECH_SERVICE_ADDRESS', 'SPEECH_SERVICE_VOICE', 'SPEECH_SERVICE_SPEED')
+        saved = {key: general.get(key) for key in keys}
+        self.addCleanup(general.update, saved)
+        general.update({'SPEECH_SERVICE_ENABLED': enabled, 'SPEECH_SERVICE_ADDRESS': address,
+                        'SPEECH_SERVICE_VOICE': 'bf_emma', 'SPEECH_SERVICE_SPEED': 3.0})
+
+    def announcer_client(self, remote_addr='10.0.0.5'):
+        '''A second socket client, released from the announcer claimants when the test ends.'''
+        client = server.SOCKET_IO.test_client(server.APP)
+        # the test client sets no address; give it one, as tabs are grouped by machine
+        server.SOCKET_IO.server.environ[client.eio_sid]['REMOTE_ADDR'] = remote_addr
+        def close():
+            if client.is_connected():
+                client.emit('release_announcer')
+                client.disconnect()
+        self.addCleanup(close)
+        return client
+
+    @staticmethod
+    def announcer_msgs(client):
+        return [r['args'][0] for r in client.get_received() if r['name'] == 'speech_announcer']
+
+    def test_speech_service_urls(self):
+        self.speech_service_config(address='192.168.1.50:8765')
+        self.assertEqual(server.get_speech_service_urls(),
+                         {'voices': 'http://192.168.1.50:8765/voices', 'callout': 'http://192.168.1.50:8765/callout'})
+        self.speech_service_config(address='https://tts.local/api/speak/')
+        self.assertEqual(server.get_speech_service_urls(),
+                         {'voices': 'https://tts.local/voices', 'callout': 'https://tts.local/api/speak'})
+        for address in ('', '   ', 'ftp://tts.local'):
+            self.speech_service_config(address=address)
+            self.assertIsNone(server.get_speech_service_urls())
+            self.assertFalse(server.speech_service_enabled())
+
+    def test_speech_announcer_is_most_recent_active_page(self):
+        self.speech_service_config()
+        first = self.announcer_client()
+        second = self.announcer_client()
+        first.emit('claim_announcer', {'active': True})
+        self.assertEqual(self.announcer_msgs(first), [{'announcer': True, 'enabled': True}])
+        second.emit('claim_announcer', {'active': True})
+        self.assertEqual(self.announcer_msgs(second), [{'announcer': True, 'enabled': True}])
+        self.assertEqual(self.announcer_msgs(first), [{'announcer': False, 'enabled': True}])
+        # a passive claim registers without taking over
+        second.emit('claim_announcer', {'active': False})
+        self.assertEqual(self.announcer_msgs(second), [{'announcer': True, 'enabled': True}])
+        self.assertEqual(self.announcer_msgs(first), [])
+        second.emit('release_announcer')
+        self.assertEqual(self.announcer_msgs(first), [{'announcer': True, 'enabled': True}])
+
+    def test_speech_announcer_hands_off_after_disconnect(self):
+        self.speech_service_config()
+        first = self.announcer_client()
+        second = self.announcer_client()
+        first.emit('claim_announcer', {'active': True})
+        second.emit('claim_announcer', {'active': False})
+        self.announcer_msgs(second)
+        with mock.patch.object(server, 'AUDIO_HANDOFF_GRACE_SECS', 0.05):
+            first.disconnect()
+            self.assertEqual(self.announcer_msgs(second), [])  # waits out the grace period first
+            gevent.sleep(0.2)
+        self.assertEqual(self.announcer_msgs(second), [{'announcer': True, 'enabled': True}])
+
+    def test_speech_announcer_told_when_service_turned_on(self):
+        self.speech_service_config(enabled=False)
+        page = self.announcer_client()
+        page.emit('claim_announcer', {'active': True})
+        self.assertEqual(self.announcer_msgs(page), [{'announcer': True, 'enabled': False}])
+        self.client.emit('set_config', {'section': 'GENERAL', 'key': 'SPEECH_SERVICE_ENABLED', 'value': True})
+        self.addCleanup(server.RaceContext.serverconfig.set_item, 'GENERAL', 'SPEECH_SERVICE_ENABLED', False)
+        self.assertEqual(self.announcer_msgs(page), [{'announcer': True, 'enabled': True}])
+
+    def test_announcer_machine_leaves_callouts_to_speech_service(self):
+        self.speech_service_config()
+        other_tab = self.announcer_client()  # a page on the announcer's machine that plays audio
+        other_tab.emit('claim_audio', {'active': True})
+        self.addCleanup(other_tab.emit, 'release_audio')
+        announcer = self.announcer_client()
+        announcer.emit('claim_announcer', {'active': True})
+        muted_msgs = lambda: [r['args'][0] for r in other_tab.get_received() if r['name'] == 'callouts_muted']
+        self.assertEqual(muted_msgs(), [{'muted': True}])
+        # an audio tab that claims later on the same machine is told too
+        late_tab = self.announcer_client()
+        late_tab.emit('claim_audio', {'active': False})
+        self.addCleanup(late_tab.emit, 'release_audio')
+        self.assertIn({'muted': True}, [r['args'][0] for r in late_tab.get_received() if r['name'] == 'callouts_muted'])
+        # a tab on another machine is not affected
+        far_tab = self.announcer_client(remote_addr='10.0.0.6')
+        far_tab.emit('claim_audio', {'active': True})
+        self.addCleanup(far_tab.emit, 'release_audio')
+        self.assertNotIn('callouts_muted', [r['name'] for r in far_tab.get_received()])
+        # turning the service off gives the callouts back to the browser
+        self.client.emit('set_config', {'section': 'GENERAL', 'key': 'SPEECH_SERVICE_ENABLED', 'value': False})
+        self.assertEqual(muted_msgs(), [{'muted': False}])
+
+    def test_speak_service_sends_only_announcer_callouts(self):
+        self.speech_service_config()
+        announcer = self.announcer_client()
+        other = self.announcer_client()
+        announcer.emit('claim_announcer', {'active': True})
+        other.emit('claim_announcer', {'active': False})
+        with mock.patch.object(server.requests, 'post') as post:
+            other.emit('speak_service', {'text': 'from the other page'})
+            announcer.emit('speak_service', {'text': ' Lap 3 '})
+            announcer.emit('speak_service', {'text': 'Lap 4'})
+            announcer.emit('speak_service', {'text': '   '})
+            gevent.sleep(0.1)
+        self.assertEqual(post.call_count, 2)
+        url, = post.call_args_list[0].args
+        self.assertEqual(url, 'http://127.0.0.1:9/callout')
+        self.assertEqual(post.call_args_list[0].kwargs['json'],
+                         {'text': 'Lap 3', 'voice': 'bf_emma', 'speed': 2.0, 'block': 'none'})
+        self.assertEqual(post.call_args_list[1].kwargs['json']['text'], 'Lap 4')
+
+    def test_speak_service_ignored_when_disabled(self):
+        self.speech_service_config(enabled=False)
+        announcer = self.announcer_client()
+        announcer.emit('claim_announcer', {'active': True})
+        with mock.patch.object(server.requests, 'post') as post:
+            announcer.emit('speak_service', {'text': 'Lap 3'})
+            gevent.sleep(0.1)
+        post.assert_not_called()
+
+    def test_speech_service_failure_is_logged(self):
+        self.speech_service_config()
+        with mock.patch.object(server.requests, 'post', side_effect=server.requests.ConnectionError('down')), \
+                self.assertLogs(server.logger, 'WARNING') as logs:
+            server.queue_speech_service_callout('Lap 3')
+            gevent.sleep(0.1)
+        self.assertIn('Speech service callout failed', logs.output[0])
+
+    def test_get_speech_service_voices(self):
+        self.speech_service_config()
+        reply = mock.Mock()
+        reply.json.return_value = {'voices': [{'name': 'af_sarah', 'lang': 'en-us'}, 'bf_emma', {'lang': 'x'}]}
+        with mock.patch.object(server.requests, 'get', return_value=reply) as get:
+            resp = self.client.emit('get_speech_service_voices', callback=True)
+        self.assertEqual(get.call_args.args[0], 'http://127.0.0.1:9/voices')
+        self.assertEqual(resp, {'voices': [{'name': 'af_sarah', 'lang': 'en-us'}, {'name': 'bf_emma', 'lang': ''}]})
+        with mock.patch.object(server.requests, 'get', side_effect=server.requests.ConnectionError('down')):
+            resp = self.client.emit('get_speech_service_voices', callback=True)
+        self.assertEqual(resp['voices'], [])
+        self.assertIn('down', resp['error'])
+
 if __name__ == '__main__':
     unittest.main()

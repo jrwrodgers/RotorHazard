@@ -81,6 +81,10 @@ class Config:
         self.config['GENERAL']['DB_AUTOBKP_NUM_KEEP'] = 30
         self.config['GENERAL']['SYNC_LEADTIME_SECS'] = 0.9  # lead time for race stage/start signals
         self.config['GENERAL']['AUDIO_SINGLE_TAB'] = True  # play audio only in each machine's most recently viewed tab
+        self.config['GENERAL']['SPEECH_SERVICE_ENABLED'] = False  # send callouts to an external speech service
+        self.config['GENERAL']['SPEECH_SERVICE_ADDRESS'] = ''  # host:port of the speech service
+        self.config['GENERAL']['SPEECH_SERVICE_VOICE'] = 'af_sarah'  # voice name on the speech service
+        self.config['GENERAL']['SPEECH_SERVICE_SPEED'] = 1.0  # speech rate, 0.5 to 2.0
         self.config['GENERAL']['LOG_SENSORS_DATA_RATE'] = 300  # rate at which to log sensor data
         self.config['GENERAL']['SERIAL_PORTS'] = []
         self.config['GENERAL']['MOCK_NODES'] = 0
